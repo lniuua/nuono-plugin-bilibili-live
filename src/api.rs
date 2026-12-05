@@ -430,7 +430,7 @@ pub fn live_keyboard(uid: &str, room_url: &str) -> Value {
                         "render_data": {
                             "label": "取消订阅",
                             "visited_label": "已取消",
-                            "style": 0
+                            "style": 3
                         },
                         "action": {
                             "type": 2,
