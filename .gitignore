@@ -1,0 +1,55 @@
+# Rust 构建与性能分析产物（保留 Cargo.lock）
+target/
+*.profraw
+*.profdata
+
+# 操作系统元数据文件
+.DS_Store
+._*
+.AppleDouble/
+.LSOverride
+__MACOSX/
+.Spotlight-V100/
+.Trashes/
+Thumbs.db
+Thumbs.db:encryptable
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# 本地运行数据与安装元数据
+/data/
+/logs/
+/cache/
+/tmp/
+/nuono.toml
+/.nuono-pin
+*.log
+
+# 本地密钥文件（保留示例模板）
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+!.env.*.example
+!.env.*.sample
+!.env.*.template
+
+# 辅助脚本缓存与本地环境
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.cache/
+.venv/
+venv/
+
+# 本地编辑器状态
+.idea/
+.vscode/*.local.*
+.vscode/settings.local.json
+*.swp
+*.swo
+*~
