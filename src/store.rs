@@ -235,6 +235,35 @@ pub async fn delete_subscription(
     Ok(affected > 0)
 }
 
+pub async fn delete_scope_subscriptions(
+    db: &Database,
+    route: &RuntimeBotRoute,
+    scope: &SubscriptionScope,
+) -> NuonoResult<Vec<Subscription>> {
+    let subscriptions = list_subscriptions(db, route, scope).await?;
+    if subscriptions.is_empty() {
+        return Ok(subscriptions);
+    }
+
+    let sql = format!(
+        "DELETE FROM {} \
+         WHERE platform=$1 AND instance_id=$2 AND bot_self_id=$3 AND {}=$4",
+        scope.table(),
+        scope.column()
+    );
+    db.execute(
+        &sql,
+        vec![
+            PluginSqlValue::Text(route.platform.clone()),
+            PluginSqlValue::Text(route.instance_id.clone()),
+            PluginSqlValue::Text(route.bot_self_id.clone()),
+            PluginSqlValue::Text(scope.id().to_owned()),
+        ],
+    )
+    .await?;
+    Ok(subscriptions)
+}
+
 pub async fn all_uids(db: &Database) -> NuonoResult<Vec<String>> {
     let rows = db
         .query_rows(

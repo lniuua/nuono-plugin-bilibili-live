@@ -7,6 +7,7 @@ mod api;
 mod config;
 mod store;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -22,7 +23,7 @@ use nuono_plugin::{
 
 use api::{HttpLiveStatusSource, LiveInfo, now_ms};
 use config::Config;
-use store::{Subscription, SubscriptionScope, UpStatus};
+use store::{SubscriptionScope, UpStatus};
 
 const PLUGIN_ID: &str = "bilibili-live";
 const DEFAULT_USAGE: &str = "订阅up123456";
@@ -374,18 +375,29 @@ async fn subscribe(
             if info.is_live() {
                 let cover = live_cover(&state.ctx, &route.platform, &baseline).await;
                 send_live_card(
+                    db,
                     &bot,
                     &target,
+                    &scope,
                     &baseline,
                     cover.as_deref(),
                     reply_message_id,
                 )
-                .await;
+                .await?;
             }
         }
         Some(status) if info.is_live() && status.session_key == info.session_key() => {
             let cover = live_cover(&state.ctx, &route.platform, &status).await;
-            send_live_card(&bot, &target, &status, cover.as_deref(), reply_message_id).await;
+            send_live_card(
+                db,
+                &bot,
+                &target,
+                &scope,
+                &status,
+                cover.as_deref(),
+                reply_message_id,
+            )
+            .await?;
         }
         Some(_) => {}
     }
@@ -677,8 +689,17 @@ async fn check_once(
             } else {
                 None
             };
-            let sent = send_live_card(bot, &subscription.target(), status, cover, None).await;
-            if sent {
+            let outcome = send_live_card(
+                ctx.db(),
+                bot,
+                &subscription.target(),
+                &subscription.scope,
+                status,
+                cover,
+                None,
+            )
+            .await?;
+            if outcome == PushOutcome::Sent {
                 summary.live_notified += 1;
             }
         }
@@ -692,26 +713,36 @@ async fn check_once(
                     tokio::time::sleep(Duration::from_millis(300)).await;
                 }
                 let markdown = api::supports_markdown(&subscription.route().platform);
-                let sent = push_message(
+                let target = subscription.target();
+                let outcome = push_message(
+                    ctx.db(),
                     Some(bot),
-                    subscription,
+                    &target,
+                    &subscription.scope,
+                    &subscription.uid,
                     api::offline_message(&status.uname, &status.uid, *live_since_ms, now, markdown),
                 )
-                .await
-                    || (markdown
-                        && push_message(
-                            Some(bot),
-                            subscription,
-                            api::offline_message(
-                                &status.uname,
-                                &status.uid,
-                                *live_since_ms,
-                                now,
-                                false,
-                            ),
-                        )
-                        .await);
-                if sent {
+                .await?;
+                let outcome = if outcome == PushOutcome::Failed && markdown {
+                    push_message(
+                        ctx.db(),
+                        Some(bot),
+                        &target,
+                        &subscription.scope,
+                        &subscription.uid,
+                        api::offline_message(
+                            &status.uname,
+                            &status.uid,
+                            *live_since_ms,
+                            now,
+                            false,
+                        ),
+                    )
+                    .await?
+                } else {
+                    outcome
+                };
+                if outcome == PushOutcome::Sent {
                     summary.offline_notified += 1;
                 }
             }
@@ -730,58 +761,139 @@ async fn live_cover(ctx: &PluginContext, platform: &str, status: &UpStatus) -> O
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PushOutcome {
+    Sent,
+    Failed,
+    Unreachable,
+}
+
+fn unreachable_reason(
+    route: &RuntimeBotRoute,
+    scope: &SubscriptionScope,
+    error: &NuonoError,
+) -> Option<&'static str> {
+    if !api::supports_markdown(&route.platform) {
+        return None;
+    }
+
+    let message = error.to_string();
+    let has_code = |code: &str| message.contains(&format!("err_code={code}"));
+    match scope {
+        SubscriptionScope::Group(_) if has_code("40034101") || has_code("40054003") => {
+            Some("机器人不在群内")
+        }
+        SubscriptionScope::Private(_) if has_code("40054004") => {
+            Some("机器人非好友")
+        }
+        _ => None,
+    }
+}
+
+async fn cleanup_unreachable_scope(
+    db: &nuono_plugin::db::Database,
+    route: &RuntimeBotRoute,
+    scope: &SubscriptionScope,
+    error: &NuonoError,
+) -> NuonoResult<bool> {
+    let Some(reason) = unreachable_reason(route, scope, error) else {
+        return Ok(false);
+    };
+
+    let removed = store::delete_scope_subscriptions(db, route, scope).await?;
+    let mut cleaned_uids = HashSet::new();
+    for subscription in &removed {
+        if cleaned_uids.insert(subscription.uid.as_str())
+            && !store::has_any_subscription(db, &subscription.uid).await?
+        {
+            store::delete_status(db, &subscription.uid).await?;
+        }
+    }
+    tracing::warn!(
+        %reason,
+        platform = %route.platform,
+        session = %scope.id(),
+        removed = removed.len(),
+        %error,
+        "推送目标不可达，已清理该会话的全部直播订阅"
+    );
+    Ok(true)
+}
+
 /// 发送开播卡片。
 ///
 /// QQ 走原生 Markdown + 「输入并发送」键盘（通过 `call_routed` 下发带键盘的动作），
-/// 其他平台或 QQ 失败时回退为纯文本 + 封面图。
+/// 其他平台或 QQ 失败时回退为纯文本 + 封面图；不可达会话会清理全部订阅且不回退。
 async fn send_live_card(
+    db: &nuono_plugin::db::Database,
     bot: &Bot,
     target: &RuntimeMessageTarget,
+    scope: &SubscriptionScope,
     status: &UpStatus,
     cover: Option<&str>,
     reply_message_id: Option<&str>,
-) -> bool {
+) -> NuonoResult<PushOutcome> {
     if api::supports_markdown(&target.route.platform) {
         match api::qq_live_action(target, status, cover, reply_message_id) {
             Ok(action) => {
                 let sent = action.clone();
                 match bot.call_routed(&target.route, action).await {
-                    Ok(_) => return true,
+                    Ok(_) => return Ok(PushOutcome::Sent),
                     Err(error) => {
-                        tracing::warn!(%error, action = %sent, "QQ 直播卡片发送失败，回退纯文本")
+                        tracing::warn!(%error, action = %sent, "QQ 直播卡片发送失败");
+                        if cleanup_unreachable_scope(db, &target.route, scope, &error).await? {
+                            return Ok(PushOutcome::Unreachable);
+                        }
+                        tracing::warn!(action = %sent, "回退纯文本发送 QQ 直播提醒");
                     }
                 }
             }
             Err(error) => tracing::warn!(%error, "构造 QQ 直播卡片失败，回退纯文本"),
         }
     }
-    match bot.send_routed(target, api::live_message(status)).await {
-        Ok(_) => true,
-        Err(error) => {
-            tracing::warn!(%error, "直播提醒发送失败");
-            false
-        }
-    }
+    push_message(
+        db,
+        Some(bot),
+        target,
+        scope,
+        &status.uid,
+        api::live_message(status),
+    )
+    .await
 }
 
 async fn push_message(
-    bot: Option<&Arc<Bot>>,
-    subscription: &Subscription,
+    db: &nuono_plugin::db::Database,
+    bot: Option<&Bot>,
+    target: &RuntimeMessageTarget,
+    scope: &SubscriptionScope,
+    uid: &str,
     message: MessageBuilder,
-) -> bool {
+) -> NuonoResult<PushOutcome> {
     let Some(bot) = bot else {
-        return false;
+        return Ok(PushOutcome::Failed);
     };
-    match bot.send_routed(&subscription.target(), message).await {
-        Ok(_) => true,
+    match bot.send_routed(target, message).await {
+        Ok(_) => Ok(PushOutcome::Sent),
         Err(error) => {
             tracing::warn!(
                 %error,
-                session = %subscription.scope.id(),
-                uid = %subscription.uid,
+                session = %scope.id(),
+                uid,
                 "直播提醒发送失败"
             );
-            false
+            if cleanup_unreachable_scope(
+                db,
+                &target.route,
+                scope,
+                &error,
+            )
+            .await?
+            {
+                Ok(PushOutcome::Unreachable)
+            } else {
+                Ok(PushOutcome::Failed)
+            }
         }
     }
 }
@@ -893,5 +1005,83 @@ impl MountedLifecycle for LiveLifecycle {
             PluginStatusMetric::new("订阅主播", uids.to_string()),
             PluginStatusMetric::new("订阅关系", subscriptions.to_string()),
         ])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_qq_unreachable_group_and_private_targets() {
+        let group = SubscriptionScope::Group("g".into());
+        let private = SubscriptionScope::Private("u".into());
+        let route = RuntimeBotRoute::new("qq_official", "instance", "bot");
+        assert_eq!(
+            unreachable_reason(
+                &route,
+                &group,
+                &NuonoError::Platform(
+            "QQ API POST /v2/groups/g/messages failed with 400 Bad Request (err_code=40034101): 机器人非群成员".into()
+                ),
+            ),
+            Some("机器人不在群内")
+        );
+        assert_eq!(
+            unreachable_reason(
+                &route,
+                &group,
+                &NuonoError::Platform(
+            "QQ API POST /v2/groups/g/messages failed with 400 Bad Request (err_code=40054003): 机器人不是群成员".into()
+                ),
+            ),
+            Some("机器人不在群内")
+        );
+        assert_eq!(
+            unreachable_reason(
+                &route,
+                &private,
+                &NuonoError::Platform(
+                    "QQ API POST /v2/users/u/messages failed with 400 Bad Request (err_code=40054004): not a friend".into()
+                ),
+            ),
+            Some("私聊对象不是好友")
+        );
+        assert_eq!(
+            unreachable_reason(
+                &route,
+                &private,
+                &NuonoError::Platform(
+                    "QQ API POST /v2/users/u/messages failed (err_code=40054013): user refused messages".into()
+                ),
+            ),
+            None
+        );
+        assert_eq!(
+            unreachable_reason(
+                &route,
+                &private,
+                &NuonoError::Platform("不是好友".into()),
+            ),
+            None
+        );
+        assert_eq!(
+            unreachable_reason(
+                &route,
+                &private,
+                &NuonoError::Platform(
+            "QQ API POST /v2/groups/g/messages failed with 400 Bad Request (err_code=40034105): 无主动消息权限".into()
+                ),
+            ),
+            None
+        );
+        assert_eq!(
+            unreachable_reason(
+                &RuntimeBotRoute::new("onebot", "instance", "bot"),
+                &group,
+                &NuonoError::Platform("机器人非群成员".into()),
+            ),
+            None
+        );
     }
 }
